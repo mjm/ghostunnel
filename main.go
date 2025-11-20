@@ -23,11 +23,13 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math/rand"
 	"net"
 	"net/http"
 	"net/http/pprof"
 	"os"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -97,7 +99,7 @@ var (
 	clientCommand       = app.Command("client", "Client mode (plain TCP/UNIX listener -> TLS target).")
 	clientListenAddress = clientCommand.Flag("listen", "Address and port to listen on (can be HOST:PORT, unix:PATH, systemd:NAME or launchd:NAME).").PlaceHolder("ADDR").Required().String()
 	// Note: can't use .TCP() for clientForwardAddress because we need to set the original string in tls.Config.ServerName.
-	clientForwardAddress = clientCommand.Flag("target", "Address to forward connections to (must be HOST:PORT).").PlaceHolder("ADDR").Required().String()
+	clientForwardAddress = clientCommand.Flag("target", "Address to forward connections to (can be HOST:PORT, unix:PATH, systemd:NAME, launchd:NAME, or srv:HOST).").PlaceHolder("ADDR").String()
 	clientUnsafeListen   = clientCommand.Flag("unsafe-listen", "If set, does not limit listen to localhost, 127.0.0.1, [::1], or UNIX sockets.").Bool()
 	clientServerName     = clientCommand.Flag("override-server-name", "If set, overrides the server name used for hostname verification.").PlaceHolder("NAME").String()
 	clientProxy          = clientCommand.Flag("proxy", "If set, connect to target over given proxy (HTTP CONNECT or SOCKS5). Must be a proxy URL.").PlaceHolder("URL").URL()
@@ -539,6 +541,7 @@ func run(args []string) error {
 		logger.Printf("using target address %s", *clientForwardAddress)
 
 		dial, policy, err := clientBackendDialer(tlsConfigSource, network, address, host)
+
 		if err != nil {
 			logger.Printf("error: unable to build dialer: %s\n", err)
 			return err
@@ -865,10 +868,28 @@ func clientBackendDialer(
 
 	clientConfig := mustGetClientConfig(tlsConfigSource, config)
 	d := certloader.DialerWithCertificate(clientConfig, *connectTimeout, dialer)
-	return func(ctx context.Context) (net.Conn, error) {
+
+	var dialFunc proxy.DialFunc
+	if network == "srv" {
+		dialFunc = func(ctx context.Context) (net.Conn, error) {
+			_, records, err := net.DefaultResolver.LookupSRV(ctx, "", "", address)
+			if len(records) == 0 {
+				return nil, err
+			}
+
+			i := rand.Intn(len(records))
+			r := records[i]
+
+			addr := net.JoinHostPort(r.Target, strconv.FormatUint(uint64(r.Port), 10))
+			return d.DialContext(ctx, "tcp", addr)
+		}
+	} else {
+		dialFunc = func(ctx context.Context) (net.Conn, error) {
 			return d.DialContext(ctx, network, address)
-		},
-		regoPolicy, nil
+		}
+	}
+
+	return dialFunc, regoPolicy, nil
 }
 
 func proxyLoggerFlags(flags []string) int {
